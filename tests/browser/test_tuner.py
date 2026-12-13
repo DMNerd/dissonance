@@ -42,6 +42,27 @@ try:
     b.shot(f"tuner-{W}")
     m.js("document.querySelector('#tu-close').click()")
     check("closing stops the microphone", wait("!document.querySelector('#dlg-tuner').open && document.querySelector('#dlg-tuner').dataset.mic==='off'"))
+    # strings heard an octave (or two) too high (loud harmonics, small mics) still count as their own string:
+    # the G string's G4 must not show up as the high E, the ukulele's C5 not as the A (dialog closed = mic off)
+    reads = m.js("""
+      const out = {}, hz = m => 440 * Math.pow(2, (m - 69) / 12), sel = document.querySelector('#tu-tuning');
+      const read = (t, m, lock) => { sel.value = t; sel.onchange({target: sel});
+        if (lock !== undefined) document.querySelectorAll('#tu-strings .ib')[lock].click();
+        for (let i = 0; i < 40; i++) showPitch(hz(m));
+        return document.querySelector('#tu-note').firstChild.textContent + ' ' + document.querySelector('#tu-info').textContent.split(' · ')[1]; };
+      out.g_octave = read('guitar', 67.1);          // G4 = 2nd harmonic of G3, 10 ct sharp
+      out.g_two = read('guitar', 79);               // 4th harmonic
+      out.lowe_octave = read('guitar', 52);         // E3 = 2nd harmonic of the low E (not the D string)
+      out.d_octave = read('guitar', 62);            // D4 = 2nd harmonic of D3 (not the high E)
+      out.g_flat = read('guitar', 53);              // G string 2 semitones flat: still G
+      out.g = read('guitar', 54.8);
+      out.uke_c = read('ukulele', 72);              // C5 = 2nd harmonic of C4 (not the A)
+      out.locked = read('guitar', 67.05, 3);        // G string tapped, G4 heard
+      out.chromatic = read('guitar', 86);           // D6: no string or harmonic near
+      return out;""")
+    want = {"g_octave": "G +10 ct", "g_two": "G 0 ct", "lowe_octave": "E 0 ct", "d_octave": "D 0 ct", "g_flat": "G -50 ct",
+            "g": "G -20 ct", "uke_c": "C 0 ct", "locked": "G +5 ct", "chromatic": "D 0 ct"}
+    check("octave harmonics map onto their own string", reads == want, {k: (reads.get(k), v) for k, v in want.items() if reads.get(k) != v})
     # from a song: the ⚙ menu opens the tuner for the song's instrument
     m.cmd("WebDriver:Navigate", {"url": BASE + "/#/song/Beispiel%20Chor%20-%20Abendlied.cho"})
     wait("document.querySelector('#sheet .c')")

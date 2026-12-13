@@ -171,7 +171,7 @@ dialog.wide { width:min(760px, calc(100% - 24px)); }
 dialog.tuner { width:min(460px, calc(100% - 24px)); }
 .tu-head { display:flex; gap:8px; align-items:center; }
 .tu-head h2 { flex:1; margin:0; }
-.tu-head select { width:auto; }
+.tu-head select { width:auto; min-width:0; flex:0 1 auto; text-overflow:ellipsis; }  /* narrow phones: the select shrinks, the ✕ stays visible */
 .tu-note { text-align:center; margin:14px 0 4px; font-size:4rem; font-weight:700; line-height:1; font-variant-numeric:tabular-nums; }
 .tu-note sub { font-size:1.4rem; font-weight:400; color:var(--mute); vertical-align:baseline; }
 .tu-note.ok { color:var(--ok); }
@@ -4635,7 +4635,7 @@ function detectPitch(buf, sr, minHz = 60, maxHz = 1200) {
   const a = c[tau - 1], b = c[tau], e = c[tau + 1], den = a - 2 * b + e;  // parabola through the dip
   return sr / (den ? tau + (a - e) / (2 * den) : tau);
 }
-const tuner = { ctx: null, stream: null, an: null, timer: 0, hist: [], cents: null, lock: null, near: null, tuned: new Set(), quiet: 0 };
+const tuner = { ctx: null, stream: null, an: null, timer: 0, hist: [], cents: null, lock: null, near: null, tuned: new Set(), quiet: 0, rms: 0, pluck: false };
 let tuning = store.get("tuning", null), a4 = store.get("a4", 440);
 function tuningFor(inst) { return inst === "ukulele" ? (["ukulele", "ukelow"].includes(tuning) ? tuning : "ukulele") : (["guitar", "dropd"].includes(tuning) ? tuning : "guitar"); }
 function drawTuner() {
@@ -4662,18 +4662,30 @@ function showPitch(hz) {
   const needle = $("#tu-needle"), note = $("#tu-note");
   if (!hz) {
     if (++tuner.quiet > 12) { needle.classList.remove("live"); $("#tu-info").textContent = $t("Warte auf einen Ton …"); }
-    return;
+    return null;
   }
   tuner.quiet = 0;
-  const midi = 69 + 12 * Math.log2(hz / a4), notes = TUNINGS[tuning].notes;
+  let midi = 69 + 12 * Math.log2(hz / a4);
+  const notes = TUNINGS[tuning].notes;
+  // A string's 2nd/4th harmonic is often louder than its fundamental (small mics cut the bass), so the detector can
+  // hear the string an octave or two too high: the G string (G3) then reads G4, whose nearest string is the high E.
+  // Such a reading is folded back down onto the string it belongs to.
+  const dist = (n, m) => Math.abs(n - m), nearest = m => notes.reduce((x, y) => dist(y, m) < dist(x, m) ? y : x);
   let target = tuner.lock;
-  if (target === null) {  // nearest string if it is within a fourth, else the nearest note of the chromatic scale
-    const best = notes.reduce((x, y) => Math.abs(y - midi) < Math.abs(x - midi) ? y : x);
-    target = Math.abs(best - midi) <= 5 ? best : Math.round(midi);
+  if (target === null) {
+    const best = nearest(midi);
+    if (dist(best, midi) <= 1.5) target = best;  // close to a string: that string
+    else {
+      // an octave or two above a string (within a quarter tone): that string's harmonic
+      const oct = [12, 24].map(o => [o, nearest(midi - o)]).find(([o, n]) => dist(n, midi - o) <= 0.5);
+      if (oct) { midi -= oct[0]; target = oct[1]; }
+      else target = dist(best, midi) <= 5 ? best : Math.round(midi);  // badly out of tune string, else chromatic
+    }
     const near = notes.includes(target) ? target : null;
     if (near !== tuner.near) { tuner.near = near; drawTuner(); }
-  }
+  } else midi -= 12 * Math.round((midi - target) / 12);  // locked string: any octave of it counts
   const cents = Math.max(-50, Math.min(50, (midi - target) * 100));
+  if (tuner.pluck) tuner.cents = null;  // a new pluck: no smoothing across it
   tuner.cents = tuner.cents === null ? cents : tuner.cents * 0.6 + cents * 0.4;
   const c = Math.round(tuner.cents), ok = Math.abs(tuner.cents) < 5;
   note.replaceChildren(document.createTextNode(noteName(target)), el("sub", "", String(Math.floor(target / 12 - 1))));
@@ -4682,27 +4694,48 @@ function showPitch(hz) {
   $("#tu-info").textContent = hz.toFixed(1) + " Hz · " + (c > 0 ? "+" : "") + c + " ct · "
     + (ok ? $t("gestimmt ✓") : c < 0 ? $t("zu tief – höher stimmen ↑") : $t("zu hoch – tiefer stimmen ↓"));
   if (ok && notes.includes(target) && !tuner.tuned.has(target)) { tuner.tuned.add(target); drawTuner(); }
+  return { target, cents: tuner.cents, ok };
 }
 function tick() {
   const an = tuner.an; if (!an) return;
   const raw = new Float32Array(an.fftSize); an.getFloatTimeDomainData(raw);
-  let buf = raw, sr = tuner.ctx.sampleRate;
+  tuneBlock(raw, tuner.ctx.sampleRate);
+}
+/* one block of microphone samples (the newest fftSize samples, every 50 ms) -> pitch -> display; returns what is shown */
+function tuneBlock(raw, sr) {
+  let buf = raw;
   if (sr > 30000) {  // halve the rate (average pairs): 4x less work, still plenty for strings up to ~1 kHz
     buf = new Float32Array(raw.length >> 1);
     for (let i = 0; i < buf.length; i++) buf[i] = (raw[2 * i] + raw[2 * i + 1]) / 2;
     sr /= 2;
   }
+  let rms = 0; for (let i = 0; i < buf.length; i++) rms += buf[i] * buf[i];
+  rms = Math.sqrt(rms / buf.length);
+  tuner.pluck = rms > 0.01 && rms > tuner.rms * 2;  // the level jumps: the string was (re)plucked
+  tuner.rms = tuner.rms * 0.7 + rms * 0.3;
   const hz = detectPitch(buf, sr);
+  if (tuner.pluck) tuner.hist = [];  // a new pluck: start over (its first moment is noisy)
   // median of the last readings: plucks start with noise and harmonics
   if (hz) { tuner.hist.push(hz); if (tuner.hist.length > 5) tuner.hist.shift(); } else tuner.hist = [];
   const med = tuner.hist.length >= 3 ? [...tuner.hist].sort((x, y) => x - y)[tuner.hist.length >> 1] : 0;
-  showPitch(med);
+  return showPitch(med);
+}
+/* (tests) a recording through the tuner as the microphone would deliver it: 4096-sample window every 50 ms;
+   returns [seconds, string or note (MIDI), cents, in tune] per block, null for blocks without a reading */
+function tunerReplay(samples, sr, tuningKey = "guitar") {
+  tuning = tuningKey; Object.assign(tuner, { lock: null, near: null, cents: null, hist: [], quiet: 99, rms: 0 });
+  const out = [], hop = Math.round(sr * 0.05);
+  for (let end = 4096; end <= samples.length; end += hop) {
+    const r = tuneBlock(samples.subarray(end - 4096, end), sr);
+    out.push(r ? [end / sr, r.target, r.cents, r.ok] : null);
+  }
+  return out;
 }
 async function openTuner(inst) {
   tuning = tuningFor(inst || instrument);
   const sel = $("#tu-tuning"); sel.replaceChildren(...Object.entries(TUNINGS).map(([k, t]) => new Option($t(t.name).replace(/\(.*\)/, "(" + t.notes.map(noteName).join(" ") + ")"), k))); sel.value = tuning;
   $("#tu-a4").value = a4; $("#tu-tone").checked = store.get("tuneTone", true);
-  Object.assign(tuner, { lock: null, near: null, cents: null, hist: [], quiet: 99 }); tuner.tuned.clear();
+  Object.assign(tuner, { lock: null, near: null, cents: null, hist: [], quiet: 99, rms: 0 }); tuner.tuned.clear();
   $("#tu-note").textContent = "–"; $("#tu-note").classList.remove("ok"); $("#tu-needle").className = "tu-needle"; $("#tu-needle").style.left = "50%";
   $("#tu-msg").textContent = ""; $("#tu-info").textContent = $t("Mikrofon wird gestartet …");
   const meter = $("#tu-meter");

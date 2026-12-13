@@ -65,7 +65,8 @@
 - Keyboard and Bluetooth page turners: space = play/pause, arrow keys / page up/down = turn the page.
 - The back arrow and the title stay at the top while you scroll; the end of the song never hides behind the controls.
 - **Tuner** in the browser (👤 or ⚙ menu at the top right → Tuner): guitar (standard, drop D) and ukulele (GCEA, low G) – it
-  detects the string you pluck, or tap a string to lock it and hear its note; adjustable A4. Uses the microphone,
+  detects the string you pluck (also when the microphone mostly hears an octave higher), or tap a string to lock it
+  and hear its note; adjustable A4. Uses the microphone,
   needs HTTPS.
 - Keeps the screen awake (Screen Wake Lock, with a fallback for older browsers).
 
